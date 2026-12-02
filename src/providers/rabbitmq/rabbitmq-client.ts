@@ -309,9 +309,12 @@ export class RabbitMQClient extends MessagingClient {
       ch.on("error", (error: Error) => this.handleChannelError(error));
       ch.once("close", () => this.handleChannelClose(ch));
       ch.on("return", (msg: amqplib.Message) => {
-        const id = msg.properties.messageId;
-        this.log("warn", `Unroutable message ${id} returned (routing key '${msg.fields.routingKey}')`);
-        if (id) this.returnedMessageIds.add(id);
+        this.log(
+          "warn",
+          `Unroutable message ${msg.properties.messageId} returned (routing key '${msg.fields.routingKey}')`
+        );
+        const publishId = msg.properties.headers?.["x-publish-id"];
+        if (publishId) this.returnedPublishIds.add(publishId);
       });
 
       const prefetch = Math.max(1, this.rabbitConfig.prefetch || 10);
@@ -405,50 +408,65 @@ export class RabbitMQClient extends MessagingClient {
       throw new PublishError("Message not sent: not connected to RabbitMQ");
     }
 
-    const exchangeName = this.getExchangeName(eventType);
-    // Always set, so consumers can deduplicate redeliveries and returns can be matched.
-    const messageId = options.messageId ?? uuidv4();
-    await new Promise<void>((resolve, reject) => {
-      try {
-        const content = Buffer.from(JSON.stringify(message));
-        ch.publish(
-          exchangeName,
-          topic,
-          content,
-          {
-            persistent: true,
-            contentType: "application/json",
-            expiration: options.ttl?.toString(),
-            priority: options.priority,
-            ...options,
-            messageId,
-          },
-          (err) => {
-            if (err) {
-              reject(new PublishError(`Broker did not accept message ${messageId}: ${err.message ?? err}`));
-            } else if (this.returnedMessageIds.delete(messageId)) {
-              reject(
-                new PublishError(`No queue is bound to '${exchangeName}' for routing key '${topic}'`)
-              );
-            } else {
-              resolve();
-            }
-          }
-        );
-      } catch (error: any) {
-        reject(new PublishError(`Failed to publish message: ${error.message}`));
-      }
+    let content: Buffer;
+    try {
+      content = Buffer.from(JSON.stringify(message));
+    } catch (error: any) {
+      throw new PublishError(`Failed to serialize message: ${error.message}`);
+    }
+    await this.sendConfirmed(ch, this.getExchangeName(eventType), topic, content, {
+      persistent: true,
+      contentType: "application/json",
+      expiration: options.ttl?.toString(),
+      priority: options.priority,
+      ...options,
+      // Always set, so consumers can deduplicate redeliveries.
+      messageId: options.messageId ?? uuidv4(),
     });
     return true;
   }
 
   /**
-   * Ids of mandatory messages the broker returned as unroutable. The broker sends the return
-   * before the confirm, so publish() checks this set in its confirm callback.
-   * shortcut: matches by messageId, so two in-flight mandatory publishes sharing a caller-set
-   * messageId can be confused; track per-publish tokens if that ever matters.
+   * One-off ids of mandatory publishes the broker returned as unroutable. The broker sends the
+   * return before the confirm, so sendConfirmed() checks this set in its confirm callback.
    */
-  private returnedMessageIds = new Set<string>();
+  private returnedPublishIds = new Set<string>();
+
+  /**
+   * Publish and wait for the broker's confirm. A mandatory message carries a unique
+   * `x-publish-id` header, so a return is matched to exactly this publish.
+   */
+  private sendConfirmed(
+    ch: amqplib.ConfirmChannel,
+    exchange: string,
+    routingKey: string,
+    content: Buffer,
+    properties: amqplib.Options.Publish
+  ): Promise<void> {
+    const publishId = properties.mandatory ? uuidv4() : undefined;
+    const headers = publishId
+      ? { ...properties.headers, "x-publish-id": publishId }
+      : properties.headers;
+    return new Promise((resolve, reject) => {
+      try {
+        ch.publish(exchange, routingKey, content, { ...properties, headers }, (err) => {
+          if (err) {
+            reject(new PublishError(`Broker did not accept the message: ${err.message ?? err}`));
+          } else if (publishId && this.returnedPublishIds.delete(publishId)) {
+            reject(
+              new PublishError(
+                `No queue is bound to '${exchange || "(default exchange)"}' for routing key '${routingKey}'`
+              )
+            );
+          } else {
+            resolve();
+          }
+        });
+      } catch (error: any) {
+        reject(new PublishError(`Failed to publish message: ${error.message}`));
+      }
+    });
+  }
 
   /**
    * Subscribes to a specified topic.
@@ -798,7 +816,13 @@ export class RabbitMQClient extends MessagingClient {
       ]) {
         delete headers[key];
       }
-      await this.publishConfirmed(ch, "", target, msg, headers);
+      try {
+        await this.publishConfirmed(ch, "", target, msg, headers);
+      } catch (error) {
+        // Keep it parked: e.g. the target queue no longer exists.
+        ch.nack(msg, false, true);
+        throw error;
+      }
       ch.ack(msg);
       moved++;
     }
@@ -1108,7 +1132,10 @@ export class RabbitMQClient extends MessagingClient {
     }
   }
 
-  /** Publish a copy of a delivered message and wait for the broker to confirm it. */
+  /**
+   * Publish a copy of a delivered message and wait for the broker to confirm it.
+   * Mandatory: a copy that reaches no queue fails, so the caller never acks the original.
+   */
   private publishConfirmed(
     ch: amqplib.ConfirmChannel,
     exchange: string,
@@ -1118,14 +1145,10 @@ export class RabbitMQClient extends MessagingClient {
   ): Promise<void> {
     // userId must match the connection's user or the broker closes the channel.
     const { userId, clusterId, headers: _headers, ...properties } = msg.properties as any;
-    return new Promise((resolve, reject) => {
-      try {
-        ch.publish(exchange, routingKey, msg.content, { ...properties, headers }, (err) =>
-          err ? reject(err) : resolve()
-        );
-      } catch (error) {
-        reject(error);
-      }
+    return this.sendConfirmed(ch, exchange, routingKey, msg.content, {
+      ...properties,
+      headers,
+      mandatory: true,
     });
   }
 

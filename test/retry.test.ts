@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { Message, RabbitMQClient, SubscriptionError } from "../src";
+import { Message, PublishError, RabbitMQClient, SubscriptionError } from "../src";
 import { BrokerAdmin, createClient, sleep, uniq, waitFor } from "./helpers";
 
 class ValidationError extends Error {}
@@ -248,6 +248,51 @@ describe("RabbitMQClient retry and dead-lettering", () => {
     await waitFor(async () => (await admin.messageCount(dlq)) === 2, { message: "parked" });
 
     expect(await c.replayDeadLetters(dlq)).toBe(2);
+  });
+
+  it("keeps a failed message when its dead-letter exchange routes nowhere", async () => {
+    const deadLetterExchange = uniq("dlx");
+    admin.trackExchange(deadLetterExchange);
+    exchange = uniq("x");
+    admin.trackExchange(exchange);
+    // A DLX with no queue bound: the copy would be dropped and the original acked.
+    const c = createClient({ exchange, deadLetterExchange });
+    clients.push(c);
+    await c.connect();
+    const queueName = queue();
+    let calls = 0;
+    await c.subscribe(
+      "t.nowhere",
+      () => {
+        calls++;
+        if (calls === 1) throw new Error("boom");
+      },
+      { queueName, ackMode: "auto" }
+    );
+
+    await c.publish("t.nowhere", {});
+
+    await waitFor(() => calls === 2, { message: "redelivery after unroutable dead-letter" });
+  });
+
+  it("leaves a message parked when replay cannot route it", async () => {
+    const c = await connectedClient();
+    const queueName = queue();
+    await c.subscribe(
+      "t.replaymissing",
+      () => {
+        throw new Error("boom");
+      },
+      { queueName, ackMode: "auto" }
+    );
+    await c.publish("t.replaymissing", {});
+    const dlq = `${queueName}.dlq`;
+    await waitFor(async () => (await admin.messageCount(dlq)) === 1, { message: "parked" });
+
+    await expect(
+      c.replayDeadLetters(dlq, { targetQueue: uniq("missing") })
+    ).rejects.toBeInstanceOf(PublishError);
+    await waitFor(async () => (await admin.messageCount(dlq)) === 1, { message: "still parked" });
   });
 
   it("caps error headers on parked messages", async () => {

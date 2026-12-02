@@ -707,8 +707,10 @@ How it works:
   message is dead-lettered with error headers: to the `subscribeWithDLX` exchange, else
   `retry.deadLetterQueue`, else the global `deadLetterExchange`, else `<queueName>.dlq`.
   Error headers are capped (`x-error` 1000 chars, `x-error-stack` 2000).
-- Copies are published with publisher confirms, and the original is acked only after the
-  broker confirmed the copy.
+- Copies are published with publisher confirms and as `mandatory`: the original is acked only
+  after the broker confirmed the copy reached a queue. If it reaches none (for example a
+  `deadLetterExchange` with no queue bound), the original is requeued and an error is logged on
+  every attempt, so fix the binding.
 
 Retry works with `subscribe`, `subscribeToFanout` and `subscribeWithDLX`, in both ack modes.
 In `manual` mode it applies when the handler throws before calling `ack`/`nack`/`reject`.
