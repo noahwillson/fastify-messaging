@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { Message, RabbitMQClient, SubscriptionError } from "../src";
+import { Message, PublishError, RabbitMQClient, SubscriptionError } from "../src";
 import { BrokerAdmin, createClient, sleep, uniq, waitFor } from "./helpers";
 
 class ValidationError extends Error {}
@@ -9,10 +9,10 @@ describe("RabbitMQClient retry and dead-lettering", () => {
   const clients: RabbitMQClient[] = [];
   let exchange: string;
 
-  async function connectedClient() {
+  async function connectedClient(overrides: { deadLetterTtl?: number } = {}) {
     exchange = uniq("x");
     admin.trackExchange(exchange);
-    const c = createClient({ exchange });
+    const c = createClient({ exchange, ...overrides });
     clients.push(c);
     await c.connect();
     return c;
@@ -84,6 +84,39 @@ describe("RabbitMQClient retry and dead-lettering", () => {
       "x-original-routing-key": "t.fail",
       "x-original-queue": queueName,
     });
+  });
+
+  it("deletes dead-lettered messages once deadLetterTtl expires", async () => {
+    const c = await connectedClient({ deadLetterTtl: 300 });
+    const queueName = queue();
+    await c.subscribe(
+      "t.ttl",
+      () => {
+        throw new Error("boom");
+      },
+      { queueName, ackMode: "auto", retry: { delays: [] } }
+    );
+
+    await c.publish("t.ttl", {});
+
+    const dlq = `${queueName}.dlq`;
+    await waitFor(async () => (await admin.messageCount(dlq)) === 1, { message: "parked" });
+    await waitFor(async () => (await admin.messageCount(dlq)) === 0, { message: "expired" });
+  });
+
+  it("keeps an existing DLQ that was created without deadLetterTtl", async () => {
+    const queueName = queue();
+    const ch = await admin.channel();
+    await ch.assertQueue(`${queueName}.dlq`, { durable: true });
+    await ch.close();
+
+    const c = await connectedClient({ deadLetterTtl: 300 });
+    await c.subscribe("t.ttl.old", () => {}, {
+      queueName,
+      ackMode: "auto",
+      retry: { delays: [] },
+    });
+    expect(c.getConnectionStatus().connected).toBe(true);
   });
 
   it("sends non-retryable errors straight to the dead-letter queue", async () => {
@@ -196,6 +229,90 @@ describe("RabbitMQClient retry and dead-lettering", () => {
       { n: 2, retryCount: 0 },
     ]);
     expect(await admin.messageCount(dlq)).toBe(0);
+  });
+
+  it("stops replaying at the messages that were parked when it started", async () => {
+    const c = await connectedClient();
+    const queueName = queue();
+    // Still broken: every replayed message goes straight back to the DLQ.
+    await c.subscribe(
+      "t.replayloop",
+      () => {
+        throw new Error("still broken");
+      },
+      { queueName, ackMode: "auto" }
+    );
+    await c.publish("t.replayloop", { n: 1 });
+    await c.publish("t.replayloop", { n: 2 });
+    const dlq = `${queueName}.dlq`;
+    await waitFor(async () => (await admin.messageCount(dlq)) === 2, { message: "parked" });
+
+    expect(await c.replayDeadLetters(dlq)).toBe(2);
+  });
+
+  it("keeps a failed message when its dead-letter exchange routes nowhere", async () => {
+    const deadLetterExchange = uniq("dlx");
+    admin.trackExchange(deadLetterExchange);
+    exchange = uniq("x");
+    admin.trackExchange(exchange);
+    // A DLX with no queue bound: the copy would be dropped and the original acked.
+    const c = createClient({ exchange, deadLetterExchange });
+    clients.push(c);
+    await c.connect();
+    const queueName = queue();
+    let calls = 0;
+    await c.subscribe(
+      "t.nowhere",
+      () => {
+        calls++;
+        if (calls === 1) throw new Error("boom");
+      },
+      { queueName, ackMode: "auto" }
+    );
+
+    await c.publish("t.nowhere", {});
+
+    await waitFor(() => calls === 2, { message: "redelivery after unroutable dead-letter" });
+  });
+
+  it("leaves a message parked when replay cannot route it", async () => {
+    const c = await connectedClient();
+    const queueName = queue();
+    await c.subscribe(
+      "t.replaymissing",
+      () => {
+        throw new Error("boom");
+      },
+      { queueName, ackMode: "auto" }
+    );
+    await c.publish("t.replaymissing", {});
+    const dlq = `${queueName}.dlq`;
+    await waitFor(async () => (await admin.messageCount(dlq)) === 1, { message: "parked" });
+
+    await expect(
+      c.replayDeadLetters(dlq, { targetQueue: uniq("missing") })
+    ).rejects.toBeInstanceOf(PublishError);
+    await waitFor(async () => (await admin.messageCount(dlq)) === 1, { message: "still parked" });
+  });
+
+  it("caps error headers on parked messages", async () => {
+    const c = await connectedClient();
+    const queueName = queue();
+    await c.subscribe(
+      "t.bigerror",
+      () => {
+        throw new Error("x".repeat(50000));
+      },
+      { queueName, ackMode: "auto" }
+    );
+    await c.publish("t.bigerror", {});
+    const dlq = `${queueName}.dlq`;
+    await waitFor(async () => (await admin.messageCount(dlq)) === 1, { message: "parked" });
+
+    const parked = await admin.get(dlq);
+    if (!parked) throw new Error("no parked message");
+    expect(String(parked.properties.headers?.["x-error"]).length).toBeLessThanOrEqual(1000);
+    expect(String(parked.properties.headers?.["x-error-stack"]).length).toBeLessThanOrEqual(2000);
   });
 
   describe("subscribeWithDLX", () => {

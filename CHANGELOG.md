@@ -1,5 +1,39 @@
 # fastify-messaging
 
+## 2.0.0
+
+### Upgrading from 1.x
+
+- `publish()` no longer returns `false`. Replace `if (!(await publish(...)))` fallbacks (e.g. saving the message for a later retry) with `try { await publish(...) } catch (err) { ... }`. Un-awaited `publish()` calls now need a `.catch()`.
+- Named subscriptions without `retry` or a DLX now park failing messages in `<queueName>.dlq` instead of requeueing them forever.
+- Subscriptions that use `subscribeWithDLX` with their own `x-dead-letter-*` arguments keep their queues exactly as before.
+
+### Major Changes
+
+- 3b8732c: Reliability hardening. Breaking changes:
+
+  - `publish()` / `publishToFanout()` now wait for the broker's confirm and throw `PublishError` when not connected or when the broker rejects the message. They no longer return `false`.
+  - A failing message with no `retry` or DLX configured is parked in `<queueName>.dlq` instead of being requeued forever. Every named subscription now declares that queue. On temporary (unnamed) queues it is redelivered once, then dropped.
+  - `subscribeToFanout` now applies `arguments`, `durable`, `exclusive` and `autoDelete`. If you passed arguments before (they were ignored), an existing queue may need recreating.
+  - New dead-letter queues are quorum queues with no delivery limit (RabbitMQ 3.10+; tested on 3.13 and 4.1). Set `deadLetterQueueType: "classic"` to opt out. Existing DLQs are not changed.
+
+  Also:
+
+  - `mandatory: true` makes `publish()` throw `PublishError` for messages no queue is bound for.
+  - Every published message gets a `messageId` (a UUID unless set).
+  - `gracefulShutdown()` cancels consumers before draining, so no new messages arrive during shutdown.
+  - `replayDeadLetters()` stops after the messages parked when it started, and throws `PublishError` (leaving the message parked) when its target is unroutable.
+  - Retry and dead-letter copies are published as mandatory: if one reaches no queue (e.g. a `deadLetterExchange` with nothing bound), the original is requeued instead of being acked and lost.
+  - `x-error` / `x-error-stack` headers on dead-lettered messages are capped at 1000 / 2000 characters.
+
+### Minor Changes
+
+- `publish()` runs on its own channel, so a publish that makes the broker close its channel (e.g. a missing exchange) no longer restarts the consumers.
+- Dead-letter tools: `getQueueDepth()`, `peekDeadLetters()` and `purgeDeadLetters()`.
+- Metrics events: `processed`, `retried` and `dead_lettered` (`MessageProcessedEvent` / `MessageFailedEvent`).
+- `getPublishHeaders` adds headers (e.g. trace context) to every published message.
+- 3688cfa: Add `deadLetterTtl` to cap how long dead-lettered messages are kept (expired messages are deleted permanently). The global `deadLetterQueue` is now declared only if missing, so changing its arguments no longer breaks the connection with a 406.
+
 ## 1.3.0
 
 ### Minor Changes

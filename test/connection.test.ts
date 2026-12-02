@@ -101,7 +101,9 @@ describe("RabbitMQClient connection", () => {
     const ch = await admin.channel();
     // Conflicting type makes the client's assertExchange fail with 406.
     await ch.assertExchange(exchange, "fanout", { durable: false });
-    const c = client({ exchange, exchangeType: "topic" });
+    // Retry slower than the delete below: on RabbitMQ 3.13 a declare racing an in-progress
+    // delete succeeds, and then the delete removes the freshly declared exchange.
+    const c = client({ exchange, exchangeType: "topic", reconnectInterval: 300, maxReconnectDelay: 300 });
     c.on("error", () => {});
 
     await c.connect();
@@ -131,7 +133,7 @@ describe("RabbitMQClient connection", () => {
       })
       .catch(() => {});
 
-    await waitFor(async () => c.isConnected() && (await c.publish("t", {})), {
+    await waitFor(async () => c.isConnected() && (await c.publish("t", {}).catch(() => false)), {
       message: "channel recovery",
     });
   });

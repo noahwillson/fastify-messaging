@@ -315,7 +315,7 @@ Abstract class that defines the messaging interface.
 #### Methods
 
 - `connect()`: Connect to the messaging system
-- `publish<T>(topic: string, message: T, options?: MessageOptions)`: Publish a message
+- `publish<T>(topic: string, message: T, options?: MessageOptions)`: Publish a message; resolves once the broker confirmed it, throws `PublishError` otherwise
 - `subscribe<T>(topic: string, handler: MessageHandler<T>, options?: SubscriptionOptions)`: Subscribe to messages
 - `unsubscribe(subscriptionId: string)`: Unsubscribe from messages
 - `close()`: Close the connection
@@ -358,6 +358,9 @@ interface RabbitMQConfig {
   deadLetterExchange?: string;
   deadLetterQueue?: string;
   deadLetterRoutingKey?: string; // Routing key for binding DLQ to DLX
+  deadLetterTtl?: number; // ms; dead-lettered messages older than this are DELETED permanently
+  deadLetterQueueType?: "quorum" | "classic"; // default "quorum"
+  getPublishHeaders?: () => Record<string, string | number | boolean>; // e.g. trace context
   exchangeOptions?: {
     alternateExchange?: string;
     arguments?: any;
@@ -511,6 +514,21 @@ await fastify.messaging.publish(
   }
 );
 ```
+
+`publish()` resolves only after RabbitMQ confirmed the message, and throws `PublishError` when
+the broker is unreachable or rejects it. Every message gets a `messageId` (a UUID unless you
+pass one), so consumers can skip duplicates after a redelivery.
+
+By default a message that no queue is bound for is accepted and dropped (normal for events
+nobody subscribes to yet). Pass `mandatory: true` to get a `PublishError` instead:
+
+```typescript
+await fastify.messaging.publish("payment.captured", payment, { mandatory: true });
+```
+
+Publishing uses its own channel, separate from consumers: a publish error that makes RabbitMQ
+close a channel (for example publishing to an exchange that does not exist) fails only that
+`publish()` call, and the channel is reopened on the next one.
 
 ## Subscribing to Messages
 
@@ -694,8 +712,11 @@ How it works:
 - When retries are exhausted, the error is non-retryable, or the body is not valid JSON, the
   message is dead-lettered with error headers: to the `subscribeWithDLX` exchange, else
   `retry.deadLetterQueue`, else the global `deadLetterExchange`, else `<queueName>.dlq`.
-- Copies are published with publisher confirms, and the original is acked only after the
-  broker confirmed the copy.
+  Error headers are capped (`x-error` 1000 chars, `x-error-stack` 2000).
+- Copies are published with publisher confirms and as `mandatory`: the original is acked only
+  after the broker confirmed the copy reached a queue. If it reaches none (for example a
+  `deadLetterExchange` with no queue bound), the original is requeued and an error is logged on
+  every attempt, so fix the binding.
 
 Retry works with `subscribe`, `subscribeToFanout` and `subscribeWithDLX`, in both ack modes.
 In `manual` mode it applies when the handler throws before calling `ack`/`nack`/`reject`.
@@ -706,7 +727,50 @@ Once the cause is fixed, move parked messages back with a fresh retry budget:
 const moved = await client.replayDeadLetters("billing.orders.dlq", { limit: 1000 });
 ```
 
-Without `retry` or a DLX, a failing message is requeued for immediate redelivery, as before.
+A replay moves at most the messages that were parked when it started, so it ends even if they
+fail again.
+
+Without `retry` or a DLX, a failing message on a named queue is parked in `<queueName>.dlq`
+right away (no endless requeue loop); every named subscription gets that queue. On a
+temporary queue (no `queueName`) it is redelivered once, then dropped with an error log.
+
+#### Inspecting dead-letter queues
+
+```typescript
+await client.getQueueDepth("billing.orders.dlq"); // number of parked messages, e.g. for alerts
+await client.peekDeadLetters("billing.orders.dlq", 20); // [{ content, error, failedAt, retryCount, originalQueue, ... }]
+await client.purgeDeadLetters("billing.orders.dlq"); // deletes them all permanently; returns the count
+```
+
+`peekDeadLetters` leaves the messages in the queue, in order. These run on a separate channel,
+so asking about a queue that does not exist throws without affecting your consumers.
+
+#### Dead-letter queue type
+
+Dead-letter queues the client creates are **quorum queues** (replicated across the cluster,
+so parked messages survive losing a node) with no delivery limit, so peeks and failed replays
+never drop a parked message. Works on RabbitMQ 3.10+ (tested on 3.13 and 4.1; the client picks
+the right arguments for each). Set `deadLetterQueueType: "classic"` to opt out. Like retention,
+this applies only when a DLQ is first created; existing ones keep their type.
+
+#### Dead-letter retention
+
+Dead-letter queues keep messages until you replay or purge them. To cap that, set
+`deadLetterTtl` (ms) on the client. Expired messages are **deleted permanently**, so replay
+anything you need before then:
+
+```typescript
+new RabbitMQClient({ url, exchange: "events", deadLetterTtl: 14 * 24 * 60 * 60 * 1000 }); // 14 days
+```
+
+It applies to every DLQ the client creates (the global `deadLetterQueue`, `subscribeWithDLX`
+queues and `<queueName>.dlq`), but only when the queue is first created: RabbitMQ does not
+allow changing queue arguments later, so an existing DLQ keeps its old settings. For those,
+or to change the TTL later, use a policy:
+
+```bash
+rabbitmqctl set_policy dlq-retention "\.dlq$" '{"message-ttl":1209600000}' --apply-to queues
+```
 
 ### Event Handling
 
@@ -718,6 +782,49 @@ client.on("connection_permanently_down", () =>
   console.log("RabbitMQ connection is permanently down")
 );
 ```
+
+### Metrics
+
+Every handled message emits `processed`; failures also emit `retried` or `dead_lettered`.
+Wire them to your metrics library (a listener that throws is logged and ignored).
+`dead_lettered` covers messages this client moves; messages the broker dead-letters on its own
+(a queue's `x-message-ttl` or `x-max-length`) never pass through the client, so alert on
+`getQueueDepth()` of the DLQ as well.
+
+```typescript
+import { MessageFailedEvent, MessageProcessedEvent } from "fastify-messaging";
+
+client.on("processed", (e: MessageProcessedEvent) => {
+  // { queue, routingKey, messageId, durationMs, success }
+  handlerDuration.observe({ queue: e.queue, success: String(e.success) }, e.durationMs);
+});
+client.on("retried", (e: MessageFailedEvent) => retries.inc({ queue: e.queue }));
+client.on("dead_lettered", (e: MessageFailedEvent) => {
+  // { queue, routingKey, messageId, retryCount, error, destination }
+  deadLettered.inc({ queue: e.queue });
+});
+```
+
+### Tracing
+
+`getPublishHeaders` adds headers to every published message, e.g. OpenTelemetry context:
+
+```typescript
+import { context, propagation } from "@opentelemetry/api";
+
+new RabbitMQClient({
+  url,
+  exchange: "events",
+  getPublishHeaders: () => {
+    const headers: Record<string, string> = {};
+    propagation.inject(context.active(), headers);
+    return headers;
+  },
+});
+```
+
+Consumers read them from `msg.options.headers` (e.g. `propagation.extract`). Headers survive
+retries, dead-lettering and replays.
 
 ### Connection Resilience
 
@@ -754,7 +861,7 @@ Key features:
 - **Exponential Backoff**: Gradually increases delay between reconnection attempts
 - **Permanent Down State**: After maximum attempts, enters a permanent down state without crashing
 - **Background Recovery**: Periodically attempts recovery in the background
-- **Graceful Degradation**: Publishing attempts return false instead of throwing errors when disconnected
+- **Graceful Degradation**: The server keeps running while the broker is down; `publish()` throws `PublishError`, so catch it where losing the message matters
 - **Connection Status**: Provides detailed connection status information
 
 ### Graceful Shutdown
@@ -765,6 +872,10 @@ process.on("SIGINT", async () => {
   process.exit(0);
 });
 ```
+
+`gracefulShutdown` first cancels all consumers, so no new messages arrive, then waits up to
+`timeout` ms for in-flight handlers. Messages that were not acked by then are redelivered by
+the broker to another consumer.
 
 ## Topic Patterns (RabbitMQ)
 

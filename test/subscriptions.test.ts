@@ -110,10 +110,13 @@ describe("RabbitMQClient subscriptions", () => {
     });
     let reconnected = false;
     c.onReconnect(() => (reconnected = true));
+    // The event, not polling: with fast reconnects the disconnected window can be shorter than a poll.
+    const unsubscribed = new Promise<void>((resolve) =>
+      c.on("disconnected", () => resolve(c.unsubscribe(id)))
+    );
 
     dropConnection(c);
-    await waitFor(() => !c.isConnected(), { message: "disconnect" });
-    await c.unsubscribe(id);
+    await unsubscribed;
     await waitFor(() => reconnected, { message: "reconnect" });
     await c.publish("t.gone", {});
     await sleep(300);
@@ -141,23 +144,91 @@ describe("RabbitMQClient subscriptions", () => {
     expect(calls).toBe(1);
   });
 
-  it("requeues a message when the handler throws and nobody listens for errors", async () => {
+  it("parks a failing message in <queue>.dlq instead of requeueing it forever", async () => {
     const c = await connectedClient();
     const queueName = queue();
     let calls = 0;
     await c.subscribe(
       "t.flaky",
-      async (m: Message) => {
+      () => {
         calls++;
-        if (calls === 1) throw new Error("transient");
-        await m.ack();
+        throw new Error("poison");
       },
       { queueName, ackMode: "manual" }
     );
 
     await c.publish("t.flaky", {});
 
-    await waitFor(() => calls === 2, { message: "redelivery" });
+    await waitFor(async () => (await admin.messageCount(`${queueName}.dlq`)) === 1, {
+      message: "parked",
+    });
+    expect(calls).toBe(1);
+  });
+
+  it("redelivers once on a temporary queue, then drops the message", async () => {
+    const c = await connectedClient();
+    let calls = 0;
+    await c.subscribe(
+      "t.temp",
+      () => {
+        calls++;
+        throw new Error("poison");
+      },
+      { ackMode: "auto" }
+    );
+
+    await c.publish("t.temp", {});
+
+    await waitFor(() => calls === 2, { message: "one redelivery" });
+    await sleep(200);
+    expect(calls).toBe(2);
+  });
+
+  it("applies arguments to fanout queues", async () => {
+    const c = await connectedClient();
+    const eventType = uniq("evt");
+    admin.trackExchange(`events.${eventType}`);
+    const queueName = queue();
+    await c.subscribeToFanout(eventType, () => {}, queueName, {
+      ackMode: "auto",
+      arguments: { "x-max-length": 5 },
+    });
+
+    // Redeclaring with the same arguments only succeeds if the client set them.
+    const ch = await admin.channel();
+    await expect(
+      ch.assertQueue(queueName, { durable: true, arguments: { "x-max-length": 5 } })
+    ).resolves.toBeTruthy();
+    await ch.close();
+  });
+
+  it("stops new deliveries during gracefulShutdown while it drains", async () => {
+    const c = await connectedClient();
+    const exchange = (c as any).rabbitConfig.exchange;
+    const queueName = queue();
+    const handled: number[] = [];
+    let started = false;
+    await c.subscribe<{ n: number }>(
+      "t.drain",
+      async (m) => {
+        started = true;
+        await sleep(300);
+        handled.push(m.content.n);
+      },
+      { queueName, ackMode: "auto" }
+    );
+    await c.publish("t.drain", { n: 1 });
+    await waitFor(() => started, { message: "first message started" });
+
+    const shutdown = c.gracefulShutdown(2000);
+    await sleep(50);
+    const ch = await admin.channel();
+    ch.publish(exchange, "t.drain", Buffer.from(JSON.stringify({ n: 2 })));
+    await ch.close();
+    await shutdown;
+
+    expect(handled).toEqual([1]);
+    expect(await admin.messageCount(queueName)).toBe(1);
   });
 
   it("does not double-ack when a manual handler acks and then throws", async () => {
