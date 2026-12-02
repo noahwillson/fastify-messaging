@@ -131,7 +131,7 @@ describe("RabbitMQClient connection", () => {
       })
       .catch(() => {});
 
-    await waitFor(async () => c.isConnected() && (await c.publish("t", {})), {
+    await waitFor(async () => c.isConnected() && (await c.publish("t", {}).catch(() => false)), {
       message: "channel recovery",
     });
   });

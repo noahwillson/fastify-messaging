@@ -231,6 +231,45 @@ describe("RabbitMQClient retry and dead-lettering", () => {
     expect(await admin.messageCount(dlq)).toBe(0);
   });
 
+  it("stops replaying at the messages that were parked when it started", async () => {
+    const c = await connectedClient();
+    const queueName = queue();
+    // Still broken: every replayed message goes straight back to the DLQ.
+    await c.subscribe(
+      "t.replayloop",
+      () => {
+        throw new Error("still broken");
+      },
+      { queueName, ackMode: "auto" }
+    );
+    await c.publish("t.replayloop", { n: 1 });
+    await c.publish("t.replayloop", { n: 2 });
+    const dlq = `${queueName}.dlq`;
+    await waitFor(async () => (await admin.messageCount(dlq)) === 2, { message: "parked" });
+
+    expect(await c.replayDeadLetters(dlq)).toBe(2);
+  });
+
+  it("caps error headers on parked messages", async () => {
+    const c = await connectedClient();
+    const queueName = queue();
+    await c.subscribe(
+      "t.bigerror",
+      () => {
+        throw new Error("x".repeat(50000));
+      },
+      { queueName, ackMode: "auto" }
+    );
+    await c.publish("t.bigerror", {});
+    const dlq = `${queueName}.dlq`;
+    await waitFor(async () => (await admin.messageCount(dlq)) === 1, { message: "parked" });
+
+    const parked = await admin.get(dlq);
+    if (!parked) throw new Error("no parked message");
+    expect(String(parked.properties.headers?.["x-error"]).length).toBeLessThanOrEqual(1000);
+    expect(String(parked.properties.headers?.["x-error-stack"]).length).toBeLessThanOrEqual(2000);
+  });
+
   describe("subscribeWithDLX", () => {
     function dlx() {
       const dlxExchange = uniq("dlx");

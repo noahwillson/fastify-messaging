@@ -315,7 +315,7 @@ Abstract class that defines the messaging interface.
 #### Methods
 
 - `connect()`: Connect to the messaging system
-- `publish<T>(topic: string, message: T, options?: MessageOptions)`: Publish a message
+- `publish<T>(topic: string, message: T, options?: MessageOptions)`: Publish a message; resolves once the broker confirmed it, throws `PublishError` otherwise
 - `subscribe<T>(topic: string, handler: MessageHandler<T>, options?: SubscriptionOptions)`: Subscribe to messages
 - `unsubscribe(subscriptionId: string)`: Unsubscribe from messages
 - `close()`: Close the connection
@@ -513,6 +513,17 @@ await fastify.messaging.publish(
 );
 ```
 
+`publish()` resolves only after RabbitMQ confirmed the message, and throws `PublishError` when
+the broker is unreachable or rejects it. Every message gets a `messageId` (a UUID unless you
+pass one), so consumers can skip duplicates after a redelivery.
+
+By default a message that no queue is bound for is accepted and dropped (normal for events
+nobody subscribes to yet). Pass `mandatory: true` to get a `PublishError` instead:
+
+```typescript
+await fastify.messaging.publish("payment.captured", payment, { mandatory: true });
+```
+
 ## Subscribing to Messages
 
 ```typescript
@@ -695,6 +706,7 @@ How it works:
 - When retries are exhausted, the error is non-retryable, or the body is not valid JSON, the
   message is dead-lettered with error headers: to the `subscribeWithDLX` exchange, else
   `retry.deadLetterQueue`, else the global `deadLetterExchange`, else `<queueName>.dlq`.
+  Error headers are capped (`x-error` 1000 chars, `x-error-stack` 2000).
 - Copies are published with publisher confirms, and the original is acked only after the
   broker confirmed the copy.
 
@@ -707,7 +719,12 @@ Once the cause is fixed, move parked messages back with a fresh retry budget:
 const moved = await client.replayDeadLetters("billing.orders.dlq", { limit: 1000 });
 ```
 
-Without `retry` or a DLX, a failing message is requeued for immediate redelivery, as before.
+A replay moves at most the messages that were parked when it started, so it ends even if they
+fail again.
+
+Without `retry` or a DLX, a failing message on a named queue is parked in `<queueName>.dlq`
+right away (no endless requeue loop); every named subscription gets that queue. On a
+temporary queue (no `queueName`) it is redelivered once, then dropped with an error log.
 
 #### Dead-letter retention
 
@@ -774,7 +791,7 @@ Key features:
 - **Exponential Backoff**: Gradually increases delay between reconnection attempts
 - **Permanent Down State**: After maximum attempts, enters a permanent down state without crashing
 - **Background Recovery**: Periodically attempts recovery in the background
-- **Graceful Degradation**: Publishing attempts return false instead of throwing errors when disconnected
+- **Graceful Degradation**: The server keeps running while the broker is down; `publish()` throws `PublishError`, so catch it where losing the message matters
 - **Connection Status**: Provides detailed connection status information
 
 ### Graceful Shutdown
@@ -785,6 +802,10 @@ process.on("SIGINT", async () => {
   process.exit(0);
 });
 ```
+
+`gracefulShutdown` first cancels all consumers, so no new messages arrive, then waits up to
+`timeout` ms for in-flight handlers. Messages that were not acked by then are redelivered by
+the broker to another consumer.
 
 ## Topic Patterns (RabbitMQ)
 

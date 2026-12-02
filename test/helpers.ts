@@ -45,8 +45,9 @@ export class BrokerAdmin {
     return this.conn.createChannel();
   }
 
+  /** Also tracks `<name>.dlq`, which the client declares for every named queue. */
   trackQueue(...names: string[]): void {
-    names.forEach((n) => this.queues.add(n));
+    names.forEach((n) => this.queues.add(n).add(`${n}.dlq`));
   }
 
   trackExchange(...names: string[]): void {

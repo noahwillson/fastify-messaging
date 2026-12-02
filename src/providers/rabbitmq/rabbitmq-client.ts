@@ -308,6 +308,11 @@ export class RabbitMQClient extends MessagingClient {
       const ch = await openedConn.createConfirmChannel();
       ch.on("error", (error: Error) => this.handleChannelError(error));
       ch.once("close", () => this.handleChannelClose(ch));
+      ch.on("return", (msg: amqplib.Message) => {
+        const id = msg.properties.messageId;
+        this.log("warn", `Unroutable message ${id} returned (routing key '${msg.fields.routingKey}')`);
+        if (id) this.returnedMessageIds.add(id);
+      });
 
       const prefetch = Math.max(1, this.rabbitConfig.prefetch || 10);
       await ch.prefetch(prefetch);
@@ -378,8 +383,10 @@ export class RabbitMQClient extends MessagingClient {
    * @param {T} message - The message to publish.
    * @param {MessageOptions} [options={}] - Additional options for the message (e.g., TTL, priority).
    * @param {string} [eventType] - Optional event type for categorizing the message.
-   * @returns {Promise<boolean>} A promise that resolves to true if the message was published successfully, otherwise false.
-   * @throws {Error} Throws an error if the publishing fails.
+   * Resolves only after the broker confirmed the message. With `mandatory: true`, a message
+   * that no queue is bound for is rejected too.
+   * @returns {Promise<boolean>} Always true; failures throw.
+   * @throws {PublishError} When not connected, the broker rejects it, or (mandatory) it was unroutable.
    */
   public async publish<T>(
     topic: string,
@@ -388,35 +395,60 @@ export class RabbitMQClient extends MessagingClient {
     eventType?: string
   ): Promise<boolean> {
     if (this.isConnectionPermanentlyDown) {
-      this.log(
-        "warn",
-        "Message not sent - RabbitMQ connection is permanently down"
-      );
-      return false;
+      throw new PublishError("Message not sent: RabbitMQ connection is permanently down");
     }
 
     await this.ensureConnected();
 
-    if (!this.channel) {
-      return false;
+    const ch = this.channel;
+    if (!ch) {
+      throw new PublishError("Message not sent: not connected to RabbitMQ");
     }
 
-    try {
-      const exchangeName = this.getExchangeName(eventType);
-      const content = Buffer.from(JSON.stringify(message));
-
-      return this.channel.publish(exchangeName, topic, content, {
-        persistent: true,
-        contentType: "application/json",
-        expiration: options.ttl?.toString(),
-        priority: options.priority,
-        ...options,
-      });
-    } catch (error: any) {
-      this.log("error", `Failed to publish message: ${error.message}`);
-      return false;
-    }
+    const exchangeName = this.getExchangeName(eventType);
+    // Always set, so consumers can deduplicate redeliveries and returns can be matched.
+    const messageId = options.messageId ?? uuidv4();
+    await new Promise<void>((resolve, reject) => {
+      try {
+        const content = Buffer.from(JSON.stringify(message));
+        ch.publish(
+          exchangeName,
+          topic,
+          content,
+          {
+            persistent: true,
+            contentType: "application/json",
+            expiration: options.ttl?.toString(),
+            priority: options.priority,
+            ...options,
+            messageId,
+          },
+          (err) => {
+            if (err) {
+              reject(new PublishError(`Broker did not accept message ${messageId}: ${err.message ?? err}`));
+            } else if (this.returnedMessageIds.delete(messageId)) {
+              reject(
+                new PublishError(`No queue is bound to '${exchangeName}' for routing key '${topic}'`)
+              );
+            } else {
+              resolve();
+            }
+          }
+        );
+      } catch (error: any) {
+        reject(new PublishError(`Failed to publish message: ${error.message}`));
+      }
+    });
+    return true;
   }
+
+  /**
+   * Ids of mandatory messages the broker returned as unroutable. The broker sends the return
+   * before the confirm, so publish() checks this set in its confirm callback.
+   * shortcut: matches by messageId, so two in-flight mandatory publishes sharing a caller-set
+   * messageId can be confused; track per-publish tokens if that ever matters.
+   */
+  private returnedMessageIds = new Set<string>();
 
   /**
    * Subscribes to a specified topic.
@@ -551,7 +583,39 @@ export class RabbitMQClient extends MessagingClient {
 
   private async declareTopology(ch: amqplib.Channel, sub: Subscription): Promise<string> {
     const { options } = sub;
-    let queue: string;
+    // Queue arguments must stay exactly as before: RabbitMQ refuses (406) to redeclare
+    // an existing queue with different arguments.
+    let queueArgs: Record<string, unknown> = { ...(options.arguments || {}) };
+
+    if (sub.type === "dlx") {
+      const dlxRoutingKey = this.dlxRoutingKey(sub);
+      await ch.assertExchange(sub.dlxExchange!, "topic", { durable: true });
+      await this.assertQueueIfMissing(ch, sub.dlxQueue!, {
+        durable: true,
+        arguments: this.deadLetterQueueArgs(),
+      });
+      await ch.bindQueue(sub.dlxQueue!, sub.dlxExchange!, dlxRoutingKey);
+      queueArgs = {
+        "x-dead-letter-exchange": sub.dlxExchange,
+        "x-dead-letter-routing-key": dlxRoutingKey,
+        ...(options.arguments || {}),
+      };
+    } else if (sub.type === "standard" && this.config.deadLetterExchange) {
+      // Not for fanout: older versions declared fanout queues without it, so adding it would 406.
+      queueArgs = {
+        ...queueArgs,
+        "x-dead-letter-exchange": this.config.deadLetterExchange,
+        "x-dead-letter-routing-key":
+          this.config.deadLetterMessageRoutingKey || sub.topic,
+      };
+    }
+
+    const { queue } = await ch.assertQueue(this.getQueueName(sub.topic, sub.queueName), {
+      exclusive: options.exclusive ?? !sub.queueName,
+      durable: options.durable ?? !!sub.queueName,
+      autoDelete: options.autoDelete ?? !sub.queueName,
+      arguments: queueArgs,
+    });
 
     if (sub.type === "fanout") {
       const exchangeName = this.getExchangeName(sub.topic);
@@ -560,46 +624,8 @@ export class RabbitMQClient extends MessagingClient {
         durable: true,
         ...this.rabbitConfig.exchangeOptions,
       });
-      ({ queue } = await ch.assertQueue(this.getQueueName(sub.topic, sub.queueName), {
-        exclusive: !sub.queueName,
-        durable: !!sub.queueName,
-        autoDelete: !sub.queueName,
-      }));
       await ch.bindQueue(queue, exchangeName, "");
     } else {
-      // Queue arguments must stay exactly as before: RabbitMQ refuses (406) to redeclare
-      // an existing queue with different arguments.
-      let queueArgs: Record<string, unknown> = { ...(options.arguments || {}) };
-
-      if (sub.type === "dlx") {
-        const dlxRoutingKey = this.dlxRoutingKey(sub);
-        await ch.assertExchange(sub.dlxExchange!, "topic", { durable: true });
-        await this.assertQueueIfMissing(ch, sub.dlxQueue!, {
-          durable: true,
-          arguments: this.deadLetterQueueArgs(),
-        });
-        await ch.bindQueue(sub.dlxQueue!, sub.dlxExchange!, dlxRoutingKey);
-        queueArgs = {
-          "x-dead-letter-exchange": sub.dlxExchange,
-          "x-dead-letter-routing-key": dlxRoutingKey,
-          ...(options.arguments || {}),
-        };
-      } else if (this.config.deadLetterExchange) {
-        queueArgs = {
-          ...queueArgs,
-          "x-dead-letter-exchange": this.config.deadLetterExchange,
-          "x-dead-letter-routing-key":
-            this.config.deadLetterMessageRoutingKey || sub.topic,
-        };
-      }
-
-      ({ queue } = await ch.assertQueue(this.getQueueName(sub.topic, sub.queueName), {
-        exclusive: options.exclusive ?? !sub.queueName,
-        durable: options.durable ?? !!sub.queueName,
-        autoDelete: options.autoDelete ?? !sub.queueName,
-        arguments: queueArgs,
-      }));
-
       // Use custom exchange name if provided, otherwise use the default
       const exchangeName = options.exchangeName || this.getExchangeName();
       if (options.exchangeName) {
@@ -617,6 +643,15 @@ export class RabbitMQClient extends MessagingClient {
 
     if (options.retry) {
       await this.declareRetryQueues(ch, sub, queue);
+    }
+
+    // Declared up front: a copy published to a missing queue would be dropped silently.
+    const target = this.deadLetterTarget(sub, queue, sub.topic);
+    if (target?.exchange === "") {
+      await this.assertQueueIfMissing(ch, target.routingKey, {
+        durable: true,
+        arguments: this.deadLetterQueueArgs(),
+      });
     }
     return queue;
   }
@@ -641,14 +676,6 @@ export class RabbitMQClient extends MessagingClient {
           "x-dead-letter-exchange": "",
           "x-dead-letter-routing-key": queue,
         },
-      });
-    }
-
-    const target = this.deadLetterTarget(sub, queue, sub.topic);
-    if (target?.exchange === "") {
-      await this.assertQueueIfMissing(ch, target.routingKey, {
-        durable: true,
-        arguments: this.deadLetterQueueArgs(),
       });
     }
   }
@@ -693,7 +720,10 @@ export class RabbitMQClient extends MessagingClient {
     return sub.options.dlxRoutingKey || "#";
   }
 
-  /** Where a message goes when it will not be retried (any more), or null to requeue. */
+  /**
+   * Where a message goes when it will not be retried (any more). Every named queue gets
+   * `<queue>.dlq` as a last resort; null only for temporary (server-named) queues.
+   */
   private deadLetterTarget(
     sub: Subscription,
     queue: string,
@@ -712,7 +742,7 @@ export class RabbitMQClient extends MessagingClient {
         routingKey: this.config.deadLetterMessageRoutingKey || originalRoutingKey,
       };
     }
-    if (retry) {
+    if (retry || sub.queueName) {
       return { exchange: "", routingKey: `${queue}.dlq` };
     }
     return null;
@@ -736,7 +766,9 @@ export class RabbitMQClient extends MessagingClient {
       throw new ConnectionError("Failed to establish connection to RabbitMQ");
     }
 
-    const limit = options.limit ?? Infinity;
+    // Only what is parked now: messages that fail again during the replay must not loop forever.
+    const { messageCount } = await ch.checkQueue(deadLetterQueue);
+    const limit = Math.min(options.limit ?? Infinity, messageCount);
     let moved = 0;
     while (moved < limit) {
       const msg = await ch.get(deadLetterQueue, { noAck: false });
@@ -871,36 +903,36 @@ export class RabbitMQClient extends MessagingClient {
       return;
     }
 
+    // Stop new deliveries first, or draining never ends on a busy queue.
+    const ch = this.channel;
+    await Promise.all(
+      Array.from(this.subscriptions.values(), (sub) =>
+        sub.consumerTag ? ch.cancel(sub.consumerTag).catch(() => {}) : undefined
+      )
+    );
+
     if (this.inProgressMessages > 0) {
       this.log(
         "info",
         `Waiting for ${this.inProgressMessages} messages to complete...`
       );
 
-      try {
-        await Promise.race([
-          // Wait for in-progress messages to complete
-          new Promise<void>((resolve) => {
-            const checkInterval = setInterval(() => {
-              if (this.inProgressMessages === 0) {
-                clearInterval(checkInterval);
-                resolve();
-              }
-            }, 100);
-          }),
-          // Or timeout
-          new Promise<void>((_, reject) => {
-            setTimeout(() => {
-              reject(new Error("Shutdown timeout exceeded"));
-            }, timeout);
-          }),
-        ]);
-      } catch (error) {
-        this.log(
-          "warn",
-          `Shutdown timed out after ${timeout}ms, forcing close.`
-        );
-        // Continue with shutdown even after timeout
+      const drained = await new Promise<boolean>((resolve) => {
+        const deadline = setTimeout(() => {
+          clearInterval(poll);
+          resolve(false);
+        }, timeout);
+        const poll = setInterval(() => {
+          if (this.inProgressMessages === 0) {
+            clearInterval(poll);
+            clearTimeout(deadline);
+            resolve(true);
+          }
+        }, 20);
+      });
+      if (!drained) {
+        // Unacked messages are redelivered by the broker after the close.
+        this.log("warn", `Shutdown timed out after ${timeout}ms, forcing close.`);
       }
     }
 
@@ -1045,9 +1077,10 @@ export class RabbitMQClient extends MessagingClient {
       const target = this.deadLetterTarget(sub, queue, headers["x-original-routing-key"]);
       if (target) {
         headers["x-retry-count"] = retryCount;
-        headers["x-error"] = error instanceof Error ? error.message : String(error);
+        // Capped: headers share one frame with the rest of the message properties.
+        headers["x-error"] = (error instanceof Error ? error.message : String(error)).slice(0, 1000);
         if (error instanceof Error && error.stack) {
-          headers["x-error-stack"] = error.stack;
+          headers["x-error-stack"] = error.stack.slice(0, 2000);
         }
         headers["x-failed-at"] = new Date().toISOString();
         await this.publishConfirmed(ch, target.exchange, target.routingKey, msg, headers);
@@ -1063,13 +1096,13 @@ export class RabbitMQClient extends MessagingClient {
       return;
     }
 
-    if (retryable) {
-      // No retry or dead-letter configured: requeue for immediate redelivery.
+    // Temporary queue with nowhere to park it: one redelivery, then drop, never an endless loop.
+    if (retryable && !msg.fields.redelivered) {
       settlement.settle(() => ch.nack(msg, false, true));
     } else {
       this.log(
         "error",
-        `Rejecting unprocessable message on ${queue} (configure retry or a DLX to keep it)`
+        `Dropping failed message on ${queue} (use a queueName or a DLX to keep failed messages)`
       );
       settlement.settle(() => ch.reject(msg, false));
     }
