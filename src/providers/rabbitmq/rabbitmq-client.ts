@@ -213,7 +213,10 @@ export class RabbitMQClient extends MessagingClient {
    * If no DLX is configured, this method does nothing.
    * @private
    */
-  private async setupDeadLetterExchange(ch: amqplib.Channel): Promise<void> {
+  private async setupDeadLetterExchange(
+    ch: amqplib.Channel,
+    conn: amqplib.Connection
+  ): Promise<void> {
     if (!this.config.deadLetterExchange) {
       return;
     }
@@ -227,12 +230,19 @@ export class RabbitMQClient extends MessagingClient {
 
     // Create the Dead Letter Queue if configured
     if (this.config.deadLetterQueue) {
-      await ch.assertQueue(this.config.deadLetterQueue, {
-        durable: true,
-        arguments: {
-          ...(this.rabbitConfig.queueOptions?.arguments || {}),
+      // IfMissing: adding deadLetterTtl to an existing DLQ must not 406 the connection.
+      await this.assertQueueIfMissing(
+        ch,
+        this.config.deadLetterQueue,
+        {
+          durable: true,
+          arguments: {
+            ...(this.rabbitConfig.queueOptions?.arguments || {}),
+            ...this.deadLetterQueueArgs(),
+          },
         },
-      });
+        conn
+      );
 
       // Use specific routing key if provided, otherwise use "#" as default
       const routingKey = this.config.deadLetterRoutingKey || "#";
@@ -308,7 +318,7 @@ export class RabbitMQClient extends MessagingClient {
         { durable: true, ...this.rabbitConfig.exchangeOptions }
       );
 
-      await this.setupDeadLetterExchange(ch);
+      await this.setupDeadLetterExchange(ch, openedConn);
 
       if (this.closedByUser) {
         // close()/gracefulShutdown() ran while we were connecting: don't adopt this connection.
@@ -564,7 +574,10 @@ export class RabbitMQClient extends MessagingClient {
       if (sub.type === "dlx") {
         const dlxRoutingKey = this.dlxRoutingKey(sub);
         await ch.assertExchange(sub.dlxExchange!, "topic", { durable: true });
-        await this.assertQueueIfMissing(ch, sub.dlxQueue!, { durable: true });
+        await this.assertQueueIfMissing(ch, sub.dlxQueue!, {
+          durable: true,
+          arguments: this.deadLetterQueueArgs(),
+        });
         await ch.bindQueue(sub.dlxQueue!, sub.dlxExchange!, dlxRoutingKey);
         queueArgs = {
           "x-dead-letter-exchange": sub.dlxExchange,
@@ -633,8 +646,17 @@ export class RabbitMQClient extends MessagingClient {
 
     const target = this.deadLetterTarget(sub, queue, sub.topic);
     if (target?.exchange === "") {
-      await this.assertQueueIfMissing(ch, target.routingKey, { durable: true });
+      await this.assertQueueIfMissing(ch, target.routingKey, {
+        durable: true,
+        arguments: this.deadLetterQueueArgs(),
+      });
     }
+  }
+
+  /** Arguments for dead-letter queues: retention only, never the main queue's arguments. */
+  private deadLetterQueueArgs(): Record<string, unknown> {
+    const ttl = this.rabbitConfig.deadLetterTtl;
+    return ttl === undefined ? {} : { "x-message-ttl": ttl };
   }
 
   /**
@@ -644,13 +666,14 @@ export class RabbitMQClient extends MessagingClient {
   private async assertQueueIfMissing(
     ch: amqplib.Channel,
     name: string,
-    options: amqplib.Options.AssertQueue
+    options: amqplib.Options.AssertQueue,
+    conn: amqplib.Connection | null = this.connection
   ): Promise<void> {
-    if (!this.connection) {
+    if (!conn) {
       throw new ConnectionError("Not connected to RabbitMQ");
     }
     // A 404 from checkQueue closes the channel it ran on, so probe on a throwaway one.
-    const probe = await this.connection.createChannel();
+    const probe = await conn.createChannel();
     probe.on("error", () => {});
     try {
       await probe.checkQueue(name);

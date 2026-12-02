@@ -23,6 +23,12 @@ export interface RabbitMQConfig extends MessagingConfig {
   deadLetterExchange?: string;
   deadLetterQueue?: string;
   deadLetterRoutingKey?: string;
+  /**
+   * Retention for every dead-letter queue this client creates, in ms. Expired messages are
+   * deleted permanently. Applied only when a DLQ is first created; for existing DLQs set a
+   * RabbitMQ policy instead (queue arguments cannot be changed after creation).
+   */
+  deadLetterTtl?: number;
   exchangeOptions?: {
     alternateExchange?: string;
     arguments?: any;

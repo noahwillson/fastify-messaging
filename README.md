@@ -358,6 +358,7 @@ interface RabbitMQConfig {
   deadLetterExchange?: string;
   deadLetterQueue?: string;
   deadLetterRoutingKey?: string; // Routing key for binding DLQ to DLX
+  deadLetterTtl?: number; // ms; dead-lettered messages older than this are DELETED permanently
   exchangeOptions?: {
     alternateExchange?: string;
     arguments?: any;
@@ -707,6 +708,25 @@ const moved = await client.replayDeadLetters("billing.orders.dlq", { limit: 1000
 ```
 
 Without `retry` or a DLX, a failing message is requeued for immediate redelivery, as before.
+
+#### Dead-letter retention
+
+Dead-letter queues keep messages until you replay or purge them. To cap that, set
+`deadLetterTtl` (ms) on the client. Expired messages are **deleted permanently**, so replay
+anything you need before then:
+
+```typescript
+new RabbitMQClient({ url, exchange: "events", deadLetterTtl: 14 * 24 * 60 * 60 * 1000 }); // 14 days
+```
+
+It applies to every DLQ the client creates (the global `deadLetterQueue`, `subscribeWithDLX`
+queues and `<queueName>.dlq`), but only when the queue is first created: RabbitMQ does not
+allow changing queue arguments later, so an existing DLQ keeps its old settings. For those,
+or to change the TTL later, use a policy:
+
+```bash
+rabbitmqctl set_policy dlq-retention "\.dlq$" '{"message-ttl":1209600000}' --apply-to queues
+```
 
 ### Event Handling
 

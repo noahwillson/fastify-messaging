@@ -9,10 +9,10 @@ describe("RabbitMQClient retry and dead-lettering", () => {
   const clients: RabbitMQClient[] = [];
   let exchange: string;
 
-  async function connectedClient() {
+  async function connectedClient(overrides: { deadLetterTtl?: number } = {}) {
     exchange = uniq("x");
     admin.trackExchange(exchange);
-    const c = createClient({ exchange });
+    const c = createClient({ exchange, ...overrides });
     clients.push(c);
     await c.connect();
     return c;
@@ -84,6 +84,39 @@ describe("RabbitMQClient retry and dead-lettering", () => {
       "x-original-routing-key": "t.fail",
       "x-original-queue": queueName,
     });
+  });
+
+  it("deletes dead-lettered messages once deadLetterTtl expires", async () => {
+    const c = await connectedClient({ deadLetterTtl: 300 });
+    const queueName = queue();
+    await c.subscribe(
+      "t.ttl",
+      () => {
+        throw new Error("boom");
+      },
+      { queueName, ackMode: "auto", retry: { delays: [] } }
+    );
+
+    await c.publish("t.ttl", {});
+
+    const dlq = `${queueName}.dlq`;
+    await waitFor(async () => (await admin.messageCount(dlq)) === 1, { message: "parked" });
+    await waitFor(async () => (await admin.messageCount(dlq)) === 0, { message: "expired" });
+  });
+
+  it("keeps an existing DLQ that was created without deadLetterTtl", async () => {
+    const queueName = queue();
+    const ch = await admin.channel();
+    await ch.assertQueue(`${queueName}.dlq`, { durable: true });
+    await ch.close();
+
+    const c = await connectedClient({ deadLetterTtl: 300 });
+    await c.subscribe("t.ttl.old", () => {}, {
+      queueName,
+      ackMode: "auto",
+      retry: { delays: [] },
+    });
+    expect(c.getConnectionStatus().connected).toBe(true);
   });
 
   it("sends non-retryable errors straight to the dead-letter queue", async () => {
