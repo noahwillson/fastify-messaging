@@ -31,8 +31,8 @@ export interface RabbitMQConfig extends MessagingConfig {
   deadLetterTtl?: number;
   /**
    * Queue type for dead-letter queues this client creates. Default "quorum" (replicated, with no
-   * delivery limit so peeks and failed replays never drop messages); needs RabbitMQ 4.0+.
-   * Use "classic" on RabbitMQ 3.x. Applied only when a DLQ is first created.
+   * delivery limit so peeks and failed replays never drop messages); RabbitMQ 3.10+.
+   * Applied only when a DLQ is first created.
    */
   deadLetterQueueType?: "quorum" | "classic";
   /**

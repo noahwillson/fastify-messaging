@@ -359,7 +359,7 @@ interface RabbitMQConfig {
   deadLetterQueue?: string;
   deadLetterRoutingKey?: string; // Routing key for binding DLQ to DLX
   deadLetterTtl?: number; // ms; dead-lettered messages older than this are DELETED permanently
-  deadLetterQueueType?: "quorum" | "classic"; // default "quorum" (RabbitMQ 4.0+); "classic" for 3.x
+  deadLetterQueueType?: "quorum" | "classic"; // default "quorum"
   getPublishHeaders?: () => Record<string, string | number | boolean>; // e.g. trace context
   exchangeOptions?: {
     alternateExchange?: string;
@@ -748,9 +748,10 @@ so asking about a queue that does not exist throws without affecting your consum
 #### Dead-letter queue type
 
 Dead-letter queues the client creates are **quorum queues** (replicated across the cluster,
-so parked messages survive losing a node) with no delivery limit. That needs RabbitMQ 4.0+; on
-3.x set `deadLetterQueueType: "classic"`. Like retention, this applies only when a DLQ is first
-created; existing ones keep their type.
+so parked messages survive losing a node) with no delivery limit, so peeks and failed replays
+never drop a parked message. Works on RabbitMQ 3.10+ (tested on 3.13 and 4.1; the client picks
+the right arguments for each). Set `deadLetterQueueType: "classic"` to opt out. Like retention,
+this applies only when a DLQ is first created; existing ones keep their type.
 
 #### Dead-letter retention
 
@@ -785,7 +786,10 @@ client.on("connection_permanently_down", () =>
 ### Metrics
 
 Every handled message emits `processed`; failures also emit `retried` or `dead_lettered`.
-Wire them to your metrics library (a listener that throws is logged and ignored):
+Wire them to your metrics library (a listener that throws is logged and ignored).
+`dead_lettered` covers messages this client moves; messages the broker dead-letters on its own
+(a queue's `x-message-ttl` or `x-max-length`) never pass through the client, so alert on
+`getQueueDepth()` of the DLQ as well.
 
 ```typescript
 import { MessageFailedEvent, MessageProcessedEvent } from "fastify-messaging";

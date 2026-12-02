@@ -10,16 +10,22 @@ permissions:
 
 jobs:
   test:
-    name: Test (Node ${{ matrix.node }})
+    # Names of the 4.1 jobs stay "Test (Node N)": branch protection may require them.
+    name: Test (Node ${{ matrix.node }})${{ matrix.rabbitmq != '4.1' && format(', RabbitMQ {0}', matrix.rabbitmq) || '' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         node: [20, 22]
+        rabbitmq: ["4.1"]
+        include:
+          # 3.x and 4.x treat quorum delivery limits differently; test both.
+          - node: 22
+            rabbitmq: "3.13"
 
     services:
       rabbitmq:
-        image: rabbitmq:4.1
+        image: rabbitmq:${{ matrix.rabbitmq }}
         env:
           # guest may only connect from localhost inside the container
           RABBITMQ_DEFAULT_USER: test

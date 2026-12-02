@@ -367,6 +367,7 @@ export class RabbitMQClient extends MessagingClient {
       });
       // Listen before anything else can fail: an 'error' without a listener crashes the process.
       const openedConn = conn;
+      this.brokerMajorVersion = parseInt(openedConn.connection.serverProperties.version, 10) || 0;
       openedConn.on("error", (error: Error) => this.handleConnectionError(error));
       openedConn.once("close", () => this.handleConnectionClose(openedConn));
 
@@ -748,13 +749,20 @@ export class RabbitMQClient extends MessagingClient {
     }
   }
 
+  /** Major version of the connected broker (0 if unknown). */
+  private brokerMajorVersion = 0;
+
   /** Arguments for dead-letter queues: type and retention, never the main queue's arguments. */
   private deadLetterQueueArgs(): Record<string, unknown> {
     const { deadLetterTtl, deadLetterQueueType = "quorum" } = this.rabbitConfig;
+    // A DLQ must keep returned messages (peek, failed replay). RabbitMQ 4.x quorum queues drop
+    // them after 20 returns unless the limit is -1; on 3.x the default is already unlimited
+    // and -1 means "drop on the first return", so it must not be sent there.
+    const unlimitedDeliveries =
+      deadLetterQueueType === "quorum" && this.brokerMajorVersion >= 4;
     return {
       "x-queue-type": deadLetterQueueType,
-      // Quorum queues drop messages after 20 returns by default; a DLQ must keep them.
-      ...(deadLetterQueueType === "quorum" ? { "x-delivery-limit": -1 } : {}),
+      ...(unlimitedDeliveries ? { "x-delivery-limit": -1 } : {}),
       ...(deadLetterTtl === undefined ? {} : { "x-message-ttl": deadLetterTtl }),
     };
   }

@@ -46,19 +46,30 @@ describe("RabbitMQClient dead-letter tools and metrics", () => {
     await admin.cleanup();
   });
 
-  it("creates dead-letter queues as quorum queues without a delivery limit", async () => {
+  it("creates dead-letter queues as quorum queues", async () => {
     const c = await connectedClient();
     const dlq = await park(c, queue(), 1);
 
-    // Redeclaring with the same arguments only succeeds if the client set exactly these.
+    // Redeclaring as classic is refused only if the existing queue is not classic.
     const ch = await admin.channel();
+    ch.on("error", () => {});
     await expect(
-      ch.assertQueue(dlq, {
-        durable: true,
-        arguments: { "x-queue-type": "quorum", "x-delivery-limit": -1 },
-      })
-    ).resolves.toBeTruthy();
-    await ch.close();
+      ch.assertQueue(dlq, { durable: true, arguments: { "x-queue-type": "classic" } })
+    ).rejects.toThrow(/x-queue-type/);
+  });
+
+  it("never drops a parked message however often it is returned", async () => {
+    const c = await connectedClient();
+    const dlq = await park(c, queue(), 1);
+
+    // 25 returns: past RabbitMQ 4's default quorum delivery limit (20), and on 3.x a single
+    // return is enough to drop it if the queue were declared with x-delivery-limit -1.
+    for (let i = 0; i < 25; i++) {
+      await waitFor(async () => (await c.peekDeadLetters(dlq, 1)).length === 1, {
+        message: `peek ${i + 1}`,
+      });
+    }
+    await waitFor(async () => (await c.getQueueDepth(dlq)) === 1, { message: "still parked" });
   });
 
   it("creates classic dead-letter queues when asked", async () => {
@@ -86,7 +97,9 @@ describe("RabbitMQClient dead-letter tools and metrics", () => {
       originalQueue: queueName,
       retryCount: 0,
     });
-    expect(await c.getQueueDepth(dlq)).toBe(2);
+    // Peeked messages go back asynchronously on quorum queues.
+    await waitFor(async () => (await c.getQueueDepth(dlq)) === 2, { message: "returned" });
+    expect((await c.peekDeadLetters(dlq, 5)).map((d) => d.content)).toEqual([{ n: 1 }, { n: 2 }]);
   });
 
   it("purges a dead-letter queue", async () => {
