@@ -2,6 +2,12 @@
 
 ## 2.0.0
 
+### Upgrading from 1.x
+
+- `publish()` no longer returns `false`. Replace `if (!(await publish(...)))` fallbacks (e.g. saving the message for a later retry) with `try { await publish(...) } catch (err) { ... }`. Un-awaited `publish()` calls now need a `.catch()`.
+- Named subscriptions without `retry` or a DLX now park failing messages in `<queueName>.dlq` instead of requeueing them forever.
+- Subscriptions that use `subscribeWithDLX` with their own `x-dead-letter-*` arguments keep their queues exactly as before.
+
 ### Major Changes
 
 - 3b8732c: Reliability hardening. Breaking changes:
