@@ -110,10 +110,13 @@ describe("RabbitMQClient subscriptions", () => {
     });
     let reconnected = false;
     c.onReconnect(() => (reconnected = true));
+    // The event, not polling: with fast reconnects the disconnected window can be shorter than a poll.
+    const unsubscribed = new Promise<void>((resolve) =>
+      c.on("disconnected", () => resolve(c.unsubscribe(id)))
+    );
 
     dropConnection(c);
-    await waitFor(() => !c.isConnected(), { message: "disconnect" });
-    await c.unsubscribe(id);
+    await unsubscribed;
     await waitFor(() => reconnected, { message: "reconnect" });
     await c.publish("t.gone", {});
     await sleep(300);

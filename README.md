@@ -359,6 +359,8 @@ interface RabbitMQConfig {
   deadLetterQueue?: string;
   deadLetterRoutingKey?: string; // Routing key for binding DLQ to DLX
   deadLetterTtl?: number; // ms; dead-lettered messages older than this are DELETED permanently
+  deadLetterQueueType?: "quorum" | "classic"; // default "quorum" (RabbitMQ 4.0+); "classic" for 3.x
+  getPublishHeaders?: () => Record<string, string | number | boolean>; // e.g. trace context
   exchangeOptions?: {
     alternateExchange?: string;
     arguments?: any;
@@ -523,6 +525,10 @@ nobody subscribes to yet). Pass `mandatory: true` to get a `PublishError` instea
 ```typescript
 await fastify.messaging.publish("payment.captured", payment, { mandatory: true });
 ```
+
+Publishing uses its own channel, separate from consumers: a publish error that makes RabbitMQ
+close a channel (for example publishing to an exchange that does not exist) fails only that
+`publish()` call, and the channel is reopened on the next one.
 
 ## Subscribing to Messages
 
@@ -728,6 +734,24 @@ Without `retry` or a DLX, a failing message on a named queue is parked in `<queu
 right away (no endless requeue loop); every named subscription gets that queue. On a
 temporary queue (no `queueName`) it is redelivered once, then dropped with an error log.
 
+#### Inspecting dead-letter queues
+
+```typescript
+await client.getQueueDepth("billing.orders.dlq"); // number of parked messages, e.g. for alerts
+await client.peekDeadLetters("billing.orders.dlq", 20); // [{ content, error, failedAt, retryCount, originalQueue, ... }]
+await client.purgeDeadLetters("billing.orders.dlq"); // deletes them all permanently; returns the count
+```
+
+`peekDeadLetters` leaves the messages in the queue, in order. These run on a separate channel,
+so asking about a queue that does not exist throws without affecting your consumers.
+
+#### Dead-letter queue type
+
+Dead-letter queues the client creates are **quorum queues** (replicated across the cluster,
+so parked messages survive losing a node) with no delivery limit. That needs RabbitMQ 4.0+; on
+3.x set `deadLetterQueueType: "classic"`. Like retention, this applies only when a DLQ is first
+created; existing ones keep their type.
+
 #### Dead-letter retention
 
 Dead-letter queues keep messages until you replay or purge them. To cap that, set
@@ -757,6 +781,46 @@ client.on("connection_permanently_down", () =>
   console.log("RabbitMQ connection is permanently down")
 );
 ```
+
+### Metrics
+
+Every handled message emits `processed`; failures also emit `retried` or `dead_lettered`.
+Wire them to your metrics library (a listener that throws is logged and ignored):
+
+```typescript
+import { MessageFailedEvent, MessageProcessedEvent } from "fastify-messaging";
+
+client.on("processed", (e: MessageProcessedEvent) => {
+  // { queue, routingKey, messageId, durationMs, success }
+  handlerDuration.observe({ queue: e.queue, success: String(e.success) }, e.durationMs);
+});
+client.on("retried", (e: MessageFailedEvent) => retries.inc({ queue: e.queue }));
+client.on("dead_lettered", (e: MessageFailedEvent) => {
+  // { queue, routingKey, messageId, retryCount, error, destination }
+  deadLettered.inc({ queue: e.queue });
+});
+```
+
+### Tracing
+
+`getPublishHeaders` adds headers to every published message, e.g. OpenTelemetry context:
+
+```typescript
+import { context, propagation } from "@opentelemetry/api";
+
+new RabbitMQClient({
+  url,
+  exchange: "events",
+  getPublishHeaders: () => {
+    const headers: Record<string, string> = {};
+    propagation.inject(context.active(), headers);
+    return headers;
+  },
+});
+```
+
+Consumers read them from `msg.options.headers` (e.g. `propagation.extract`). Headers survive
+retries, dead-lettering and replays.
 
 ### Connection Resilience
 

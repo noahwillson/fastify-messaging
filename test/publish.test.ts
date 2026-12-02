@@ -48,6 +48,49 @@ describe("RabbitMQClient publish", () => {
     await expect(c.publish("no.route", {})).resolves.toBe(true);
   });
 
+  it("keeps consumers running when a publish breaks its channel", async () => {
+    const c = await connectedClient();
+    const queueName = uniq("q");
+    admin.trackQueue(queueName);
+    const received: number[] = [];
+    await c.subscribe<{ n: number }>("t.iso", (m) => void received.push(m.content.n), {
+      queueName,
+      ackMode: "auto",
+    });
+    let disconnects = 0;
+    c.on("disconnected", () => disconnects++);
+
+    // Missing exchange: the broker closes the channel this publish ran on (404).
+    await expect(c.publish("t.iso", {}, {}, uniq("missing"))).rejects.toBeInstanceOf(PublishError);
+
+    await c.publish("t.iso", { n: 1 });
+    await waitFor(() => received.length === 1, { message: "delivery after the failed publish" });
+    expect(disconnects).toBe(0);
+  });
+
+  it("adds getPublishHeaders() to every message, letting per-call headers win", async () => {
+    const exchange = uniq("x");
+    admin.trackExchange(exchange);
+    const c = createClient({
+      exchange,
+      getPublishHeaders: () => ({ traceparent: "00-abc-def-01", "x-team": "core" }),
+    });
+    clients.push(c);
+    await c.connect();
+    const queueName = uniq("q");
+    admin.trackQueue(queueName);
+    const seen: Record<string, unknown>[] = [];
+    await c.subscribe("t.trace", (m: Message) => void seen.push(m.options?.headers ?? {}), {
+      queueName,
+      ackMode: "auto",
+    });
+
+    await c.publish("t.trace", {}, { headers: { "x-team": "payments" } });
+
+    await waitFor(() => seen.length === 1, { message: "delivery" });
+    expect(seen[0]).toMatchObject({ traceparent: "00-abc-def-01", "x-team": "payments" });
+  });
+
   it("throws PublishError when the broker is unreachable", async () => {
     const c = createClient({
       url: "amqp://localhost:1",

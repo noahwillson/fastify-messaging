@@ -1,2 +1,8 @@
 export { RabbitMQClient } from "./rabbitmq/rabbitmq-client";
-export { RabbitMQConfig } from "./rabbitmq/types";
+export {
+  RabbitMQConfig,
+  RabbitMQEvents,
+  MessageProcessedEvent,
+  MessageFailedEvent,
+  DeadLetter,
+} from "./rabbitmq/types";

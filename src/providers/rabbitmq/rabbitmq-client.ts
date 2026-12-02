@@ -13,7 +13,13 @@ import {
   PublishError,
   SubscriptionError,
 } from "../../core/errors";
-import { RabbitMQConfig, RabbitMQEvents } from "./types";
+import {
+  DeadLetter,
+  MessageFailedEvent,
+  MessageProcessedEvent,
+  RabbitMQConfig,
+  RabbitMQEvents,
+} from "./types";
 import { EventEmitter } from "events";
 
 type SubscribeOptions = SubscriptionOptions & { ackMode: "auto" | "manual" };
@@ -105,6 +111,15 @@ export class RabbitMQClient extends MessagingClient {
     this.rabbitEventEmitter.emit(event, ...args);
   }
 
+  /** Emit a metrics event; a throwing listener must never break message handling. */
+  private emitMetric(event: RabbitMQEvents, payload: MessageProcessedEvent | MessageFailedEvent): void {
+    try {
+      this.rabbitEventEmitter.emit(event, payload);
+    } catch (error: any) {
+      this.log("error", `'${event}' listener threw: ${error.message}`);
+    }
+  }
+
   /**
    * Set a callback function for reconnection events.
    */
@@ -160,18 +175,68 @@ export class RabbitMQClient extends MessagingClient {
     eventType?: string,
     exchangeType: string = this.rabbitConfig.exchangeType || "topic"
   ): Promise<void> {
-    await this.ensureConnected();
-
-    if (!this.channel) {
-      throw new ConnectionError("Failed to establish connection to RabbitMQ");
-    }
-
+    const ch = await this.publisherChannelOrThrow();
     const exchangeName = this.getExchangeName(eventType);
-    await this.channel.assertExchange(exchangeName, exchangeType, {
-      durable: true,
-      ...this.rabbitConfig.exchangeOptions,
-    });
+    try {
+      await ch.assertExchange(exchangeName, exchangeType, {
+        durable: true,
+        ...this.rabbitConfig.exchangeOptions,
+      });
+    } catch (error: any) {
+      throw new PublishError(`Cannot declare exchange '${exchangeName}': ${error.message}`);
+    }
   }
+
+  private publisherChannel: amqplib.ConfirmChannel | null = null;
+  private publisherChannelPromise: Promise<amqplib.ConfirmChannel> | null = null;
+
+  /**
+   * publish() runs on its own channel: a publish error that closes a channel (e.g. a missing
+   * exchange) then never takes the consumers down with it. Reopened on the next publish.
+   */
+  private async publisherChannelOrThrow(): Promise<amqplib.ConfirmChannel> {
+    if (this.isConnectionPermanentlyDown) {
+      throw new PublishError("Message not sent: RabbitMQ connection is permanently down");
+    }
+    await this.ensureConnected();
+    if (this.publisherChannel) return this.publisherChannel;
+
+    const conn = this.connection;
+    if (!conn) {
+      throw new PublishError("Message not sent: not connected to RabbitMQ");
+    }
+    this.publisherChannelPromise ??= (async () => {
+      const ch = await conn.createConfirmChannel();
+      ch.on("error", (error: Error) => this.log("warn", `Publisher channel error: ${error.message}`));
+      ch.on("return", this.onReturn);
+      ch.once("close", () => {
+        if (this.publisherChannel === ch) this.publisherChannel = null;
+      });
+      if (this.connection !== conn) {
+        await ch.close().catch(() => {});
+        throw new Error("connection closed while opening the channel");
+      }
+      this.publisherChannel = ch;
+      return ch;
+    })().finally(() => {
+      this.publisherChannelPromise = null;
+    });
+    try {
+      return await this.publisherChannelPromise;
+    } catch (error: any) {
+      throw new PublishError(`Message not sent: ${error.message}`);
+    }
+  }
+
+  /** The broker returned an unroutable mandatory message (it sends this before the confirm). */
+  private onReturn = (msg: amqplib.Message): void => {
+    this.log(
+      "warn",
+      `Unroutable message ${msg.properties.messageId} returned (routing key '${msg.fields.routingKey}')`
+    );
+    const publishId = msg.properties.headers?.["x-publish-id"];
+    if (publishId) this.returnedPublishIds.add(publishId);
+  };
 
   /**
    * Publish a message to a fanout exchange.
@@ -237,8 +302,8 @@ export class RabbitMQClient extends MessagingClient {
         {
           durable: true,
           arguments: {
-            ...(this.rabbitConfig.queueOptions?.arguments || {}),
             ...this.deadLetterQueueArgs(),
+            ...(this.rabbitConfig.queueOptions?.arguments || {}),
           },
         },
         conn
@@ -308,14 +373,7 @@ export class RabbitMQClient extends MessagingClient {
       const ch = await openedConn.createConfirmChannel();
       ch.on("error", (error: Error) => this.handleChannelError(error));
       ch.once("close", () => this.handleChannelClose(ch));
-      ch.on("return", (msg: amqplib.Message) => {
-        this.log(
-          "warn",
-          `Unroutable message ${msg.properties.messageId} returned (routing key '${msg.fields.routingKey}')`
-        );
-        const publishId = msg.properties.headers?.["x-publish-id"];
-        if (publishId) this.returnedPublishIds.add(publishId);
-      });
+      ch.on("return", this.onReturn);
 
       const prefetch = Math.max(1, this.rabbitConfig.prefetch || 10);
       await ch.prefetch(prefetch);
@@ -397,16 +455,7 @@ export class RabbitMQClient extends MessagingClient {
     options: MessageOptions = {},
     eventType?: string
   ): Promise<boolean> {
-    if (this.isConnectionPermanentlyDown) {
-      throw new PublishError("Message not sent: RabbitMQ connection is permanently down");
-    }
-
-    await this.ensureConnected();
-
-    const ch = this.channel;
-    if (!ch) {
-      throw new PublishError("Message not sent: not connected to RabbitMQ");
-    }
+    const ch = await this.publisherChannelOrThrow();
 
     let content: Buffer;
     try {
@@ -420,6 +469,7 @@ export class RabbitMQClient extends MessagingClient {
       expiration: options.ttl?.toString(),
       priority: options.priority,
       ...options,
+      headers: { ...this.rabbitConfig.getPublishHeaders?.(), ...options.headers },
       // Always set, so consumers can deduplicate redeliveries.
       messageId: options.messageId ?? uuidv4(),
     });
@@ -698,10 +748,15 @@ export class RabbitMQClient extends MessagingClient {
     }
   }
 
-  /** Arguments for dead-letter queues: retention only, never the main queue's arguments. */
+  /** Arguments for dead-letter queues: type and retention, never the main queue's arguments. */
   private deadLetterQueueArgs(): Record<string, unknown> {
-    const ttl = this.rabbitConfig.deadLetterTtl;
-    return ttl === undefined ? {} : { "x-message-ttl": ttl };
+    const { deadLetterTtl, deadLetterQueueType = "quorum" } = this.rabbitConfig;
+    return {
+      "x-queue-type": deadLetterQueueType,
+      // Quorum queues drop messages after 20 returns by default; a DLQ must keep them.
+      ...(deadLetterQueueType === "quorum" ? { "x-delivery-limit": -1 } : {}),
+      ...(deadLetterTtl === undefined ? {} : { "x-message-ttl": deadLetterTtl }),
+    };
   }
 
   /**
@@ -764,6 +819,71 @@ export class RabbitMQClient extends MessagingClient {
       return { exchange: "", routingKey: `${queue}.dlq` };
     }
     return null;
+  }
+
+  /**
+   * Run `fn` on a throwaway channel, so a broker error (e.g. 404 for a missing queue) closes
+   * only that channel, never the consumers'. Closing it returns any unacked messages.
+   */
+  private async withTempChannel<R>(fn: (ch: amqplib.Channel) => Promise<R>): Promise<R> {
+    await this.ensureConnected();
+    if (!this.connection) {
+      throw new ConnectionError("Not connected to RabbitMQ");
+    }
+    const ch = await this.connection.createChannel();
+    ch.on("error", () => {}); // The rejected call below reports it.
+    try {
+      return await fn(ch);
+    } finally {
+      await ch.close().catch(() => {});
+    }
+  }
+
+  /** Number of ready messages in a queue, e.g. to alert on dead-letter queue depth. */
+  public async getQueueDepth(queue: string): Promise<number> {
+    return this.withTempChannel(async (ch) => (await ch.checkQueue(queue)).messageCount);
+  }
+
+  /**
+   * Look at up to `limit` parked messages without removing them (they stay in the queue, in
+   * order). For quorum DLQs each peek counts as a delivery attempt, which is why they are
+   * declared without a delivery limit.
+   */
+  public async peekDeadLetters(deadLetterQueue: string, limit = 10): Promise<DeadLetter[]> {
+    return this.withTempChannel(async (ch) => {
+      const peeked: DeadLetter[] = [];
+      while (peeked.length < limit) {
+        const msg = await ch.get(deadLetterQueue, { noAck: false });
+        if (!msg) break;
+        const headers = msg.properties.headers || {};
+        let content: unknown = msg.content.toString();
+        try {
+          content = JSON.parse(content as string);
+        } catch {
+          // Keep the raw text: unparseable bodies are a common reason to be parked.
+        }
+        peeked.push({
+          content,
+          routingKey: headers["x-original-routing-key"] ?? msg.fields.routingKey,
+          messageId: msg.properties.messageId,
+          retryCount: Number(headers["x-retry-count"] ?? 0),
+          error: headers["x-error"],
+          failedAt: headers["x-failed-at"],
+          originalQueue: headers["x-original-queue"],
+          headers,
+        });
+      }
+      // Not acked: closing the channel puts them all back.
+      return peeked;
+    });
+  }
+
+  /**
+   * Permanently delete every message in a dead-letter queue.
+   * @returns The number of messages deleted.
+   */
+  public async purgeDeadLetters(deadLetterQueue: string): Promise<number> {
+    return this.withTempChannel(async (ch) => (await ch.purgeQueue(deadLetterQueue)).messageCount);
   }
 
   /**
@@ -882,6 +1002,7 @@ export class RabbitMQClient extends MessagingClient {
     const conn = this.connection;
     // Clear first so the close handlers see a stale reference and stay quiet.
     this.channel = null;
+    this.publisherChannel = null; // Closed along with the connection.
     this.connection = null;
     this.clearConsumerTags();
 
@@ -985,6 +1106,8 @@ export class RabbitMQClient extends MessagingClient {
       }
 
       this.inProgressMessages++;
+      const startedAt = Date.now();
+      let success = false;
       const settlement: Settlement = {
         done: false,
         settle: (action) => {
@@ -1049,11 +1172,19 @@ export class RabbitMQClient extends MessagingClient {
           return;
         }
 
+        success = true;
         if (ackMode === "auto") {
           settlement.settle(() => ch.ack(msg));
         }
       } finally {
         this.inProgressMessages--;
+        this.emitMetric("processed", {
+          queue,
+          routingKey: msg.properties.headers?.["x-original-routing-key"] ?? msg.fields.routingKey,
+          messageId: msg.properties.messageId,
+          durationMs: Date.now() - startedAt,
+          success,
+        } satisfies MessageProcessedEvent);
       }
     };
   }
@@ -1083,18 +1214,23 @@ export class RabbitMQClient extends MessagingClient {
     const retryCount = Number(headers["x-retry-count"] ?? 0);
     headers["x-original-routing-key"] ??= msg.fields.routingKey;
     headers["x-original-queue"] = queue;
+    const errorText = (error instanceof Error ? error.message : String(error)).slice(0, 1000);
+    const failed = (destination: string): MessageFailedEvent => ({
+      queue,
+      routingKey: headers["x-original-routing-key"],
+      messageId: msg.properties.messageId,
+      retryCount,
+      error: errorText,
+      destination,
+    });
 
     try {
       if (retry && retryable && retryCount < retry.delays.length) {
+        const retryQueue = this.retryQueueName(queue, retry.delays[retryCount]);
         headers["x-retry-count"] = retryCount + 1;
-        await this.publishConfirmed(
-          ch,
-          "",
-          this.retryQueueName(queue, retry.delays[retryCount]),
-          msg,
-          headers
-        );
+        await this.publishConfirmed(ch, "", retryQueue, msg, headers);
         settlement.settle(() => ch.ack(msg));
+        this.emitMetric("retried", failed(retryQueue));
         return;
       }
 
@@ -1102,13 +1238,17 @@ export class RabbitMQClient extends MessagingClient {
       if (target) {
         headers["x-retry-count"] = retryCount;
         // Capped: headers share one frame with the rest of the message properties.
-        headers["x-error"] = (error instanceof Error ? error.message : String(error)).slice(0, 1000);
+        headers["x-error"] = errorText;
         if (error instanceof Error && error.stack) {
           headers["x-error-stack"] = error.stack.slice(0, 2000);
         }
         headers["x-failed-at"] = new Date().toISOString();
         await this.publishConfirmed(ch, target.exchange, target.routingKey, msg, headers);
         settlement.settle(() => ch.ack(msg));
+        this.emitMetric(
+          "dead_lettered",
+          failed(target.exchange ? `${target.exchange} (${target.routingKey})` : target.routingKey)
+        );
         return;
       }
     } catch (publishError: any) {
@@ -1165,6 +1305,7 @@ export class RabbitMQClient extends MessagingClient {
     this.log("info", "RabbitMQ connection closed");
     this.connection = null;
     this.channel = null;
+    this.publisherChannel = null;
     this.clearConsumerTags();
     this.emitEvent("disconnected");
 

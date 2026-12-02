@@ -20,4 +20,11 @@ export {
 } from "./core/errors";
 
 // Provider exports
-export { RabbitMQClient, RabbitMQConfig } from "./providers";
+export {
+  RabbitMQClient,
+  RabbitMQConfig,
+  RabbitMQEvents,
+  MessageProcessedEvent,
+  MessageFailedEvent,
+  DeadLetter,
+} from "./providers";

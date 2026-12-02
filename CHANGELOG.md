@@ -9,6 +9,7 @@
   - `publish()` / `publishToFanout()` now wait for the broker's confirm and throw `PublishError` when not connected or when the broker rejects the message. They no longer return `false`.
   - A failing message with no `retry` or DLX configured is parked in `<queueName>.dlq` instead of being requeued forever. Every named subscription now declares that queue. On temporary (unnamed) queues it is redelivered once, then dropped.
   - `subscribeToFanout` now applies `arguments`, `durable`, `exclusive` and `autoDelete`. If you passed arguments before (they were ignored), an existing queue may need recreating.
+  - New dead-letter queues are quorum queues with no delivery limit, which needs RabbitMQ 4.0+. On 3.x set `deadLetterQueueType: "classic"`. Existing DLQs are not changed.
 
   Also:
 
@@ -21,6 +22,10 @@
 
 ### Minor Changes
 
+- `publish()` runs on its own channel, so a publish that makes the broker close its channel (e.g. a missing exchange) no longer restarts the consumers.
+- Dead-letter tools: `getQueueDepth()`, `peekDeadLetters()` and `purgeDeadLetters()`.
+- Metrics events: `processed`, `retried` and `dead_lettered` (`MessageProcessedEvent` / `MessageFailedEvent`).
+- `getPublishHeaders` adds headers (e.g. trace context) to every published message.
 - 3688cfa: Add `deadLetterTtl` to cap how long dead-lettered messages are kept (expired messages are deleted permanently). The global `deadLetterQueue` is now declared only if missing, so changing its arguments no longer breaks the connection with a 406.
 
 ## 1.3.0
